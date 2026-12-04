@@ -25,12 +25,16 @@
 #include "mainwindow.h"
 #include "borrowersearch.h"
 #include "kocfile.h"
+#include "kocfilelock.h"
 #include "kohadownload.h"
 #include "kohasettingsdialog.h"
 #include "kohaupload.h"
 #include "updatecheck.h"
 #include "updateinstaller.h"
 #include "credentialstore.h"
+
+int MainWindow::sLockWaitMs = 3000;
+std::function<bool( const QString & )> MainWindow::sWriteHook;
 
 MainWindow::MainWindow(QWidget *parent)
  : QMainWindow(parent)
@@ -557,9 +561,7 @@ void MainWindow::newFile()
 {
   if ( ! closeFile() ) return;
 
-  saveFileAs();
-
-  statusBar()->showMessage(tr("Starting new file."), 3000);
+  if ( saveFileAs() ) statusBar()->showMessage(tr("Starting new file."), 3000);
 }
 
 bool MainWindow::closeFile( bool skipConfirmation )
@@ -570,15 +572,22 @@ bool MainWindow::closeFile( bool skipConfirmation )
   if ( ! confirmDiscardScannedBarcodes() ) return false;
 
   // Transactions are saved to disk as they're committed, but confirm
-  // anyway in case the last save failed
-  if ( ! skipConfirmation && tableWidgetHistory->rowCount() > 0 ) {
-      int ret = QMessageBox::question(this, tr("Close File"),
-                                      tr("Close the current file? The transaction list will be cleared."),
+  // anyway in case the last save failed, and always when it did
+  if ( ( ! skipConfirmation || mLastSaveFailed ) && tableWidgetHistory->rowCount() > 0 ) {
+      QString question = mLastSaveFailed
+          ? tr("The last save failed, so some of these transactions may not be in the file.\n\n"
+               "Close the file anyway? The transaction list will be cleared.")
+          : tr("Close the current file? The transaction list will be cleared.");
+      int ret = QMessageBox::question(this, tr("Close File"), question,
                                       QMessageBox::Yes | QMessageBox::No);
       if ( ret != QMessageBox::Yes ) return false;
   }
 
   mFilePath = "";
+  mSyncedLines.clear();
+  mDeleted.clear();
+  mLastSaveFailed = false;
+  this->setWindowTitle( TITLE );
 
   clearHistory();
   cancelReturns();
@@ -603,46 +612,200 @@ void MainWindow::loadFile(const QString &filename)
 {
   if ( ! closeFile() ) return;
 
-  QFile file(filename);
-  if (file.open(QIODevice::ReadOnly|QIODevice::Text)) {
+  KocSource source;
+  {
+    KocFileLock lock( filename );
+    lock.lock( sLockWaitMs, false );
+    readSource( filename, false, source );
+  }
+
+  if ( source.read ) {
     mFilePath = filename;
 
-	QTextStream stream( &file );
-	stream.readLine(); // Ignore the header line
-	
-	QString line = stream.readLine();
-	while( !line.isEmpty() ) {
-
-		KocTransaction transaction = KocFile::parseLine( line );
-
-	    int row = tableWidgetHistory->rowCount();
-		tableWidgetHistory->insertRow(row);
-		tableWidgetHistory->setItem(row, COLUMN_TYPE, new QTableWidgetItem(transaction.type));
-		tableWidgetHistory->setItem(row, COLUMN_DATE, new QTableWidgetItem(transaction.date));
-
-		// The file doesn't carry names, look them up again from the database
-		if ( transaction.type == "issue" ) {
-			tableWidgetHistory->setItem(row, COLUMN_CARDNUMBER, new QTableWidgetItem(transaction.cardnumber));
-			tableWidgetHistory->setItem(row, COLUMN_NAME, new QTableWidgetItem( borrowerName( transaction.cardnumber ) ));
-			tableWidgetHistory->setItem(row, COLUMN_BARCODE, new QTableWidgetItem(transaction.barcode));
-		} else if ( transaction.type == "return" ) {
-			tableWidgetHistory->setItem(row, COLUMN_BARCODE, new QTableWidgetItem(transaction.barcode));
-		} else if ( transaction.type == "payment" ) {
-			tableWidgetHistory->setItem(row, COLUMN_CARDNUMBER, new QTableWidgetItem(transaction.cardnumber));
-			tableWidgetHistory->setItem(row, COLUMN_NAME, new QTableWidgetItem( borrowerName( transaction.cardnumber ) ));
-			tableWidgetHistory->setItem(row, COLUMN_PAYMENT, new QTableWidgetItem(transaction.payment));
-		}
-
-		line = stream.readLine();
+	for ( const QString & line : source.lines ) {
+		insertHistoryRow( tableWidgetHistory->rowCount(), line );
 	}
+	mSyncedLines = historyLines();
+	mDeleted = source.deleted;
 
 	rebuildSessions();
 
-	file.close();
     statusBar()->showMessage(tr("File successfully loaded."), 3000);
 	this->setWindowTitle( TITLE + " - " + mFilePath );
 
 	addRecentFile( filename );
+  }
+}
+
+// The transaction lines of a .koc file, without the header, each as this
+// program would write it. False when the file can't be read, or with
+// requireHeader when it doesn't start like a .koc file. complete says
+// whether the file is all there: its header records how many lines it
+// wrote, that many were read, and it ends with a line break rather than
+// in the middle of a line someone was still writing
+bool MainWindow::readTransactionLines( const QString & path, QStringList & lines, bool requireHeader,
+                                       KocFile::Header * header, bool * complete )
+{
+  lines.clear();
+  if ( header ) *header = KocFile::Header();
+  if ( complete ) *complete = false;
+
+  QFile file( path );
+  if ( ! file.open( QIODevice::ReadOnly ) ) return false;
+  QByteArray bytes = file.readAll();
+  if ( file.error() != QFileDevice::NoError ) return false;
+
+  // UTF-8 as this program writes it, unless a byte order mark or the
+  // header's first letter says otherwise, as a spreadsheet's "Unicode
+  // text" does
+  QString text;
+  std::optional<QStringConverter::Encoding> encoding = QStringConverter::encodingForData( bytes, u'V' );
+  if ( encoding && *encoding != QStringConverter::Utf8 ) {
+    QStringDecoder decoder( *encoding );
+    text = decoder.decode( bytes );
+  } else {
+    text = QString::fromUtf8( bytes );
+  }
+  if ( text.startsWith( QChar( 0xFEFF ) ) ) text.remove( 0, 1 );
+  text.replace( "\r\n", "\n" );
+
+  bool terminated = text.isEmpty() || text.endsWith( '\n' );
+  QStringList fileLines = text.split( '\n' );
+  if ( terminated ) fileLines.removeLast();
+
+  KocFile::Header parsed = KocFile::parseHeader( fileLines.isEmpty() ? QString() : fileLines.takeFirst() );
+  if ( requireHeader && ! parsed.valid ) return false;
+
+  // Stop at the first blank line, the end of what this program writes
+  for ( int i = 0; i < fileLines.count(); i++ ) {
+    const QString & line = fileLines.at( i );
+    if ( line.isEmpty() ) break;
+
+    // A last line with no line break after it. This program ends every
+    // line with one, so in a file it wrote that's a line cut off part
+    // way. In one written by hand it's just how the editor left it
+    if ( ! terminated && i == fileLines.count() - 1 ) {
+      if ( parsed.transactions < 0 && KocFile::isWholeLine( line ) ) lines.append( KocFile::canonicalLine( line ) );
+      break;
+    }
+
+    lines.append( KocFile::canonicalLine( line ) );
+  }
+
+  if ( header ) *header = parsed;
+  if ( complete ) *complete = parsed.valid && terminated && parsed.transactions == lines.count();
+
+  return true;
+}
+
+// Beside the file, the whole of a save in progress. See saveFile()
+QString MainWindow::recoveryPath( const QString & path )
+{
+  return path + ".saving";
+}
+
+/* The transactions on disk at path, and the deletions its header
+ * records. A copy left beside the file by a save that died part way is
+ * folded in: its lines, and the deletions it recorded. The copy is
+ * always written whole before the file is touched, so one cut short
+ * means the file is as it was and the copy is ignored. Only a save
+ * that works removes the copy. */
+bool MainWindow::readSource( const QString & path, bool requireHeader, KocSource & source )
+{
+  source = KocSource();
+
+  KocFile::Header header;
+  source.read = readTransactionLines( path, source.lines, requireHeader, &header );
+  if ( source.read ) source.deleted = header.deleted;
+  else source.lines.clear();
+
+  QStringList saved;
+  KocFile::Header savedHeader;
+  bool savedComplete = false;
+  if ( readTransactionLines( recoveryPath( path ), saved, true, &savedHeader, &savedComplete ) && savedComplete ) {
+    source.lines = KocFile::unionOf( source.lines, saved );
+    source.deleted = KocFile::unionOfDeleted( source.deleted, savedHeader.deleted );
+    source.read = true;
+  }
+
+  return source.read;
+}
+
+// One history row as it's written to the file
+QString MainWindow::historyLine( int row )
+{
+  KocTransaction transaction;
+  transaction.type = cellText( tableWidgetHistory, row, COLUMN_TYPE );
+  transaction.date = cellText( tableWidgetHistory, row, COLUMN_DATE );
+
+  if ( transaction.type == "issue" ) {
+    transaction.cardnumber = cellText( tableWidgetHistory, row, COLUMN_CARDNUMBER );
+    transaction.barcode = cellText( tableWidgetHistory, row, COLUMN_BARCODE );
+  } else if ( transaction.type == "return" ) {
+    transaction.barcode = cellText( tableWidgetHistory, row, COLUMN_BARCODE );
+  } else if ( transaction.type == "payment" ) {
+    transaction.cardnumber = cellText( tableWidgetHistory, row, COLUMN_CARDNUMBER );
+    transaction.payment = cellText( tableWidgetHistory, row, COLUMN_PAYMENT );
+  }
+
+  return KocFile::serializeLine( transaction );
+}
+
+QStringList MainWindow::historyLines()
+{
+  QStringList lines;
+  for ( int row = 0; row < tableWidgetHistory->rowCount(); row++ ) {
+    lines.append( historyLine( row ) );
+  }
+  return lines;
+}
+
+void MainWindow::insertHistoryRow( int row, const QString & line )
+{
+  KocTransaction transaction = KocFile::parseLine( line );
+
+  tableWidgetHistory->insertRow(row);
+  tableWidgetHistory->setItem(row, COLUMN_TYPE, new QTableWidgetItem(transaction.type));
+  tableWidgetHistory->setItem(row, COLUMN_DATE, new QTableWidgetItem(transaction.date));
+
+  // The file doesn't carry names, look them up again from the database
+  if ( transaction.type == "issue" ) {
+    tableWidgetHistory->setItem(row, COLUMN_CARDNUMBER, new QTableWidgetItem(transaction.cardnumber));
+    tableWidgetHistory->setItem(row, COLUMN_NAME, new QTableWidgetItem( borrowerName( transaction.cardnumber ) ));
+    tableWidgetHistory->setItem(row, COLUMN_BARCODE, new QTableWidgetItem(transaction.barcode));
+  } else if ( transaction.type == "return" ) {
+    tableWidgetHistory->setItem(row, COLUMN_BARCODE, new QTableWidgetItem(transaction.barcode));
+  } else if ( transaction.type == "payment" ) {
+    tableWidgetHistory->setItem(row, COLUMN_CARDNUMBER, new QTableWidgetItem(transaction.cardnumber));
+    tableWidgetHistory->setItem(row, COLUMN_NAME, new QTableWidgetItem( borrowerName( transaction.cardnumber ) ));
+    tableWidgetHistory->setItem(row, COLUMN_PAYMENT, new QTableWidgetItem(transaction.payment));
+  }
+}
+
+// Bring the history table in line with what other windows saved, so
+// it shows what's in the file and later saves keep it
+void MainWindow::applyMerge( const KocFile::Merge & merge )
+{
+  for ( const QString & line : merge.removedByOthers ) {
+    for ( int row = 0; row < tableWidgetHistory->rowCount(); row++ ) {
+      if ( historyLine( row ) == line ) {
+        tableWidgetHistory->removeRow( row );
+        break;
+      }
+    }
+  }
+
+  // The same places KocFile::merge() puts them, so the table and the
+  // file agree line for line
+  QStringList lines = historyLines();
+  for ( const QString & line : merge.addedByOthers ) {
+    int row = KocFile::insertPosition( lines, line );
+    lines.insert( row, line );
+    insertHistoryRow( row, line );
+  }
+
+  if ( ! merge.addedByOthers.isEmpty() || ! merge.removedByOthers.isEmpty() ) {
+    rebuildSessions();
   }
 }
 
@@ -654,46 +817,177 @@ void MainWindow::saveFile()
     saveFile(mFilePath);
 }
 
-void MainWindow::saveFile(const QString &name)
+/* Staff on a shared circulation computer each log in to their own
+ * account, so the same file can be open in several windows at once.
+ * Writing out only this window's table would erase whatever the others
+ * committed since it last looked, so first merge in what's on disk now.
+ *
+ * A line this window synced that's gone from disk was deleted by another
+ * window only if the file says so. Save As replacing the file, an older
+ * release, a write cut short, or an old copy put back all leave lines
+ * missing that nobody deleted. So each deletion is recorded in the
+ * header, and every merging save carries the records on, along with the
+ * ones this window knows of that the file lost. A line missing with no
+ * record is put back, and a line this window knows was deleted isn't.
+ * A deletion a file lost is at worst undone in a window that never saw
+ * it, until a window that did saves, never a transaction lost.
+ *
+ * The file is rewritten in place, not replaced by a new file renamed
+ * over it: on a shared folder the rename needs rights to delete another
+ * login's file, and the new file would lose the owner and permissions
+ * the old one was given so every login could write it. A whole copy of
+ * the save goes beside the file first, so a save that dies part way
+ * through leaves everything on disk. A save that fails part way puts
+ * back what the file held.
+ *
+ * merge false is Save As onto another file, which the dialog has
+ * already asked about replacing. */
+bool MainWindow::saveFile( const QString & name, bool merge )
 {
-  QFile file(name);
+  // One window at a time reads, merges and writes, so no window sees the
+  // file half written or writes over a save it never read. A save that
+  // can't lock still goes ahead, a transaction not saved is worse, and
+  // leaves any copy beside the file alone
+  KocFileLock lock( name );
+  bool locked = lock.lock( sLockWaitMs, true );
+  if ( ! locked ) qWarning() << "Could not lock" << name;
 
-  if ( file.open(QIODevice::WriteOnly|QIODevice::Text) ) {
-	QTextStream ts( &file );
-    ts << KocFile::headerLine( FILE_VERSION, VERSION ) << Qt::endl;
+  QStringList deleted;
+  int addedByOthers = 0;
+  int removedByOthers = 0;
 
-	int rowCount = tableWidgetHistory->rowCount();
+  if ( merge ) {
+    KocSource source;
+    readSource( name, true, source );
 
-	for ( int row = 0; row < rowCount; row++ ) {
+    QStringList known = KocFile::unionOfDeleted( source.deleted, mDeleted );
+    KocFile::Merge merged = KocFile::merge( mSyncedLines, historyLines(), source.lines, known, mDeleted );
+    applyMerge( merged );
+    Q_ASSERT( historyLines() == merged.lines );
+    addedByOthers = merged.addedByOthers.count();
+    removedByOthers = merged.removedByOthers.count();
+    deleted = KocFile::withDeleted( known, merged.deletedHere );
 
-		KocTransaction transaction;
-		transaction.type = tableWidgetHistory->item( row, COLUMN_TYPE )->text();
-		transaction.date = tableWidgetHistory->item( row, COLUMN_DATE )->text();
+    // The table has caught up with the file now, whether or not the
+    // write below works, and this window knows of these deletions
+    mSyncedLines = source.lines;
+    mDeleted = deleted;
+  }
 
-		if ( transaction.type == "issue" ) {
-			transaction.cardnumber = tableWidgetHistory->item( row, COLUMN_CARDNUMBER )->text();
-			transaction.barcode = tableWidgetHistory->item( row, COLUMN_BARCODE )->text();
-		} else if ( transaction.type == "return" ) {
-			transaction.barcode = tableWidgetHistory->item( row, COLUMN_BARCODE )->text();
-		} else if ( transaction.type == "payment" ) {
-			transaction.cardnumber = tableWidgetHistory->item( row, COLUMN_CARDNUMBER )->text();
-			transaction.payment = tableWidgetHistory->item( row, COLUMN_PAYMENT )->text();
-		}
+  QStringList lines = historyLines();
+  QString text = KocFile::headerLine( FILE_VERSION, VERSION, lines.count(), deleted ) + "\n";
+  for ( const QString & line : lines ) text += line + "\n";
+  QByteArray content = text.toUtf8();
 
-		ts << KocFile::serializeLine( transaction ) << Qt::endl;
-	}
+  bool ok = true;
+  QString error;
 
-	file.close();
-    statusBar()->showMessage(tr("File saved successfully."), 3000);
+  // The copy, under the lock only, as without it another window's copy
+  // may be in progress. A folder that takes no new files still saves
+  QString recovery = recoveryPath( name );
+  bool copied = false;
+  if ( locked ) {
+    QFile copy( recovery );
+    if ( copy.open( QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text ) ) {
+      copied = copy.write( content ) == content.size() && copy.flush();
+      copy.close();
+      copied = copied && copy.error() == QFileDevice::NoError && syncFileToDisk( recovery );
+      if ( ! copied ) {
+        // The disk is full, most likely. The file is untouched yet
+        ok = false;
+        error = copy.errorString();
+        QFile::remove( recovery );
+      }
+    }
+  }
+
+  if ( ok ) {
+    QByteArray original;
+    bool haveOriginal = false;
+    // Only a plain file, a device can read forever
+    if ( QFileInfo( name ).isFile() ) {
+      QFile old( name );
+      if ( old.open( QIODevice::ReadOnly ) ) {
+        original = old.readAll();
+        haveOriginal = old.error() == QFileDevice::NoError;
+      }
+    }
+
+    QFile file( name );
+    ok = file.open( QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text );
+    if ( ok ) {
+      if ( sWriteHook && ! sWriteHook( name ) ) ok = false;
+      ok = ok && file.write( content ) == content.size() && file.flush();
+      file.close();
+      ok = ok && file.error() == QFileDevice::NoError;
+      error = file.errorString();
+
+      if ( ! ok && haveOriginal ) {
+        QFile restore( name );
+        if ( restore.open( QIODevice::WriteOnly | QIODevice::Truncate ) ) {
+          restore.write( original );
+          restore.close();
+        }
+      }
+    } else {
+      error = file.errorString();
+    }
+
+    if ( ok ) syncFileToDisk( name );
+  }
+
+  // Once the file has it all the copy is done with. After a failed save
+  // it stays: it has the whole save in it, and the next save in any
+  // window takes from it what the file lacks. Not after a failed Save As
+  // though, its lines don't belong in the file it was replacing
+  if ( copied && ( ok || ! merge ) ) QFile::remove( recovery );
+
+  // Don't leave an empty file behind from a Save As that didn't work
+  if ( ! ok && lock.createdFile() && QFileInfo( name ).size() == 0 ) {
+    QFile::remove( name );
+    QFile::remove( recovery );
+  }
+
+  // Not held while a message box waits on someone
+  lock.unlock();
+
+  if ( ok ) {
+    mSyncedLines = lines;
+    mDeleted = deleted;
+    mLastSaveFailed = false;
+
+    if ( addedByOthers > 0 && removedByOthers > 0 ) {
+      statusBar()->showMessage(tr("File saved. Another login added %1 transaction(s) and deleted %2.")
+                                  .arg( addedByOthers ).arg( removedByOthers ), 10000);
+    } else if ( addedByOthers > 0 ) {
+      statusBar()->showMessage(tr("File saved, with %n transaction(s) another login added.", "",
+                                  addedByOthers), 10000);
+    } else if ( removedByOthers > 0 ) {
+      statusBar()->showMessage(tr("File saved, without %n transaction(s) another login deleted.", "",
+                                  removedByOthers), 10000);
+    } else {
+      statusBar()->showMessage(tr("File saved successfully."), 3000);
+    }
   } else {
+    // Some or all of these lines may have reached the disk, in the file
+    // or the copy beside it. Count them all as synced, so whichever did
+    // aren't taken for another login's and added again. One that didn't
+    // is missing with no deletion recorded, so it's put back
+    if ( merge ) {
+      mSyncedLines = KocFile::unionOf( mSyncedLines, lines );
+      mLastSaveFailed = true;
+    }
+
     statusBar()->showMessage(tr("Failed to save file."), 3000);
 
     QMessageBox::critical(this, tr("Failed to Save File"),
                           tr("Could not write the file:\n%1\n\n%2\n\n"
                              "Transactions are not being saved! "
                              "Check the drive and use File, Save As to pick a working location.")
-                              .arg(name, file.errorString()));
+                              .arg(name, error));
   }
+
+  return ok;
 }
 
 // The name for a new file, in the default KOC save path when one is
@@ -706,20 +1000,30 @@ QString MainWindow::defaultFilePath()
   return defaultKocSavePath + "/" + fileName;
 }
 
-void MainWindow::saveFileAs()
+bool MainWindow::saveFileAs()
 {
-  mFilePath = QFileDialog::getSaveFileName(this, TITLE + " - " + tr("Save File"),
+  QString path = QFileDialog::getSaveFileName(this, TITLE + " - " + tr("Save File"),
                             defaultFilePath(),
                             tr("Koha Offline Circulation Files (*.koc)"));
-  if ( mFilePath.isEmpty() ) return;
+  if ( path.isEmpty() ) return false;
 
-  if ( ! mFilePath.endsWith( ".koc" ) ) mFilePath += ".koc";
+  if ( ! path.endsWith( ".koc" ) ) path += ".koc";
 
+  // Picking the file already open, as the failed save message suggests
+  // once the drive is back, is an ordinary save and merges. Any other
+  // file is replaced
+  bool sameFile = ! mFilePath.isEmpty() && QFileInfo( path ) == QFileInfo( mFilePath );
+
+  // Only switch to the new file once it's written, a later save would
+  // otherwise merge against a file this window never synced with
+  if ( ! saveFile( path, sameFile ) ) return false;
+
+  mFilePath = path;
   this->setWindowTitle( TITLE + " - " + mFilePath );
 
   addRecentFile( mFilePath );
 
-  saveFile(mFilePath);
+  return true;
 }
 
 void MainWindow::addRecentFile( const QString &path )
@@ -1046,7 +1350,7 @@ void MainWindow::uploadToKoha()
         }
 
         transactions.append( transaction );
-        mUploadRowMap.append( row );
+        mUploadRowMap.append( QPersistentModelIndex( tableWidgetHistory->model()->index( row, 0 ) ) );
     }
 
     if ( transactions.isEmpty() ) {
@@ -1073,9 +1377,10 @@ void MainWindow::cancelUpload()
 
 void MainWindow::uploadTransactionResult( int index, bool ok, const QString & result )
 {
-    int row = mUploadRowMap.value( index, -1 );
-    if ( row >= 0 ) {
-        tableWidgetHistory->setItem( row, COLUMN_STATUS,
+    // Invalid when a save has since removed the row
+    QPersistentModelIndex rowIndex = mUploadRowMap.value( index );
+    if ( rowIndex.isValid() ) {
+        tableWidgetHistory->setItem( rowIndex.row(), COLUMN_STATUS,
                                      new QTableWidgetItem( ok ? tr("sent") : result.left( 120 ) ) );
     }
 
@@ -1477,11 +1782,23 @@ bool MainWindow::confirmDiscardScannedBarcodes()
   return ret == QMessageBox::Yes;
 }
 
+bool MainWindow::confirmDiscardUnsavedTransactions()
+{
+  if ( ! mLastSaveFailed || tableWidgetHistory->rowCount() == 0 ) return true;
+
+  int ret = QMessageBox::question(this, tr("Unsaved Transactions"),
+                                  tr("The last save failed, so some transactions in the History tab "
+                                     "may not be in the file. They will be lost if you quit.\n\n"
+                                     "Quit anyway?"),
+                                  QMessageBox::Yes | QMessageBox::No);
+  return ret == QMessageBox::Yes;
+}
+
 void MainWindow::closeEvent(QCloseEvent *event)
 {
   // Ask before the geometry is saved, the window may be staying open. An
   // update already asked before it installed
-  if ( ! mQuittingForUpdate && ! confirmDiscardScannedBarcodes() ) {
+  if ( ! mQuittingForUpdate && ( ! confirmDiscardScannedBarcodes() || ! confirmDiscardUnsavedTransactions() ) ) {
       event->ignore();
       return;
   }

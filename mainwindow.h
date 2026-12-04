@@ -21,9 +21,12 @@
 #define MAINWINDOW_H
 
 #include <QDateTime>
+#include <functional>
 #include <QMainWindow>
+#include <QPersistentModelIndex>
 #include <QSqlDatabase>
 #include "ui_mainwindow.h"
+#include "kocfile.h"
 
 class QLabel;
 class QCloseEvent;
@@ -60,8 +63,24 @@ class MainWindow : public QMainWindow,
         int pendingBarcodeCount();
         bool confirmDiscardScannedBarcodes();
 
-        void saveFile(const QString&);
+        bool saveFile( const QString & name, bool merge = true );
         void loadFile(const QString&);
+        QString historyLine( int row );
+        QStringList historyLines();
+        void insertHistoryRow( int row, const QString & line );
+        bool readTransactionLines( const QString & path, QStringList & lines, bool requireHeader = true,
+                                   KocFile::Header * header = nullptr, bool * complete = nullptr );
+        void applyMerge( const KocFile::Merge & merge );
+        static QString recoveryPath( const QString & path );
+
+        // What's on disk to merge with, see readSource()
+        struct KocSource {
+            bool read = false;
+            QStringList lines;
+            QStringList deleted;
+        };
+        bool readSource( const QString & path, bool requireHeader, KocSource & source );
+        bool confirmDiscardUnsavedTransactions();
         QString defaultFilePath();
 
         void addRecentFile( const QString & path );
@@ -88,7 +107,7 @@ class MainWindow : public QMainWindow,
         bool closeFile( bool skipConfirmation = false );
         void loadFile();
         void saveFile();
-        void saveFileAs();
+        bool saveFileAs();
         void openRecentFile();
         void selectBorrowersDbFile();
         void selectDefaultKocSavePath();
@@ -139,6 +158,20 @@ class MainWindow : public QMainWindow,
 
     private:
         QString mFilePath;
+        // The transaction lines this window last read from or wrote to
+        // mFilePath, so a save can tell what other windows changed since
+        QStringList mSyncedLines;
+        // The deletions recorded in the file this window last read or
+        // wrote, or tried to, so a save puts back any a file lost
+        QStringList mDeleted;
+        // The table may hold transactions the file doesn't
+        bool mLastSaveFailed = false;
+
+        // How long a save or load waits for another window's save
+        static int sLockWaitMs;
+        // Tests only: run part way through rewriting a file, after it's
+        // emptied, and false makes the write fail there
+        static std::function<bool( const QString & )> sWriteHook;
         QString defaultKocSavePath;
         QLabel *mStatLabel;
         QMenu *mRecentFilesMenu;
@@ -162,7 +195,9 @@ class MainWindow : public QMainWindow,
 
         KohaUpload *mKohaUpload;
         QProgressDialog *mUploadProgress;
-        QList<int> mUploadRowMap;
+        // Persistent, so rows a save adds or removes mid upload don't
+        // send a result to the wrong row
+        QList<QPersistentModelIndex> mUploadRowMap;
         bool mUploadRunning;
 
         QString borrowersDbFilePath;

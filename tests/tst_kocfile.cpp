@@ -40,6 +40,11 @@ class TestKocFile : public QObject
         void roundTrip();
         void formatPayment();
         void defaultFileName();
+        void defaultFileNameWithLogin();
+        void transactionLines();
+        void combineInDateOrder();
+        void combineDoesNotDoubleAFilePickedTwice();
+        void combineKeepsADoubleScan();
 };
 
 void TestKocFile::headerLine()
@@ -161,6 +166,60 @@ void TestKocFile::defaultFileName()
 
     QCOMPARE( KocFile::defaultFileName( dateTime ),
               QString("koha-offline-circ-2026-09-03-12-10-30-000.koc") );
+}
+
+// Each login's file says whose it is, a Windows name with a space or a
+// domain in it included
+void TestKocFile::defaultFileNameWithLogin()
+{
+    QDateTime dateTime( QDate( 2026, 9, 3 ), QTime( 12, 10, 30, 0 ) );
+
+    QCOMPARE( KocFile::defaultFileName( dateTime, "kkosiec" ),
+              QString("koha-offline-circ-kkosiec-2026-09-03-12-10-30-000.koc") );
+    QCOMPARE( KocFile::defaultFileName( dateTime, "CITY\\Front Desk" ),
+              QString("koha-offline-circ-CITY_Front_Desk-2026-09-03-12-10-30-000.koc") );
+    QCOMPARE( KocFile::defaultFileName( dateTime, "" ),
+              QString("koha-offline-circ-2026-09-03-12-10-30-000.koc") );
+}
+
+static const QString A = "2026-12-01 09-00-00 000\treturn\t31000000000001";
+static const QString B = "2026-12-01 09-05-00 000\tpayment\t23529001000463\t5.00";
+static const QString C = "2026-12-01 09-10-00 000\tissue\t23529001000463\t31000000000003";
+static const QString D = "2026-12-01 09-15-00 000\treturn\t31000000000004";
+
+void TestKocFile::transactionLines()
+{
+    QString header = KocFile::headerLine( "1.0", "2.0.0" );
+    QVERIFY( KocFile::isHeaderLine( header ) );
+    QVERIFY( ! KocFile::isHeaderLine( A ) );
+
+    QCOMPARE( KocFile::transactionLines( header + "\n" + A + "\n" + B + "\n" ), QStringList( { A, B } ) );
+    QCOMPARE( KocFile::transactionLines( header + "\r\n" + A + "\r\n" + B ), QStringList( { A, B } ) );
+    QCOMPARE( KocFile::transactionLines( header + "\n" + A + "\n\n" + B + "\n" ), QStringList( { A } ) );
+    QVERIFY( KocFile::transactionLines( header + "\n" ).isEmpty() );
+}
+
+// A checkout at one desk and the return at another come out in the
+// order they happened, whichever file each was in
+void TestKocFile::combineInDateOrder()
+{
+    QCOMPARE( KocFile::combine( { { A, D }, { B, C } } ), QStringList( { A, B, C, D } ) );
+    QCOMPARE( KocFile::combine( { { C }, {}, { A } } ), QStringList( { A, C } ) );
+}
+
+// The same file picked twice, or a file merged earlier picked along with
+// the files it came from, doesn't double anything
+void TestKocFile::combineDoesNotDoubleAFilePickedTwice()
+{
+    QCOMPARE( KocFile::combine( { { A, C }, { A, C } } ), QStringList( { A, C } ) );
+    QCOMPARE( KocFile::combine( { { A, B, C, D }, { A, C }, { B, D } } ), QStringList( { A, B, C, D } ) );
+}
+
+// The same return scanned twice in one file is two lines, and stays two
+void TestKocFile::combineKeepsADoubleScan()
+{
+    QCOMPARE( KocFile::combine( { { A, A }, { B } } ), QStringList( { A, A, B } ) );
+    QCOMPARE( KocFile::combine( { { A, A }, { A } } ), QStringList( { A, A } ) );
 }
 
 QTEST_APPLESS_MAIN(TestKocFile)

@@ -26,6 +26,7 @@ qt_add_executable(KohaOfflineCirculation
     mainwindow.cpp mainwindow.h mainwindow.ui
     borrowersearch.cpp borrowersearch.h borrowersearch.ui
     kocfile.cpp kocfile.h
+    kocfilelock.cpp kocfilelock.h
     borrowersdb.cpp borrowersdb.h
     kohadownload.cpp kohadownload.h
     kohasettingsdialog.cpp kohasettingsdialog.h kohasettingsdialog.ui
@@ -148,6 +149,7 @@ if(BUILD_TESTING)
         mainwindow.cpp mainwindow.h mainwindow.ui
         borrowersearch.cpp borrowersearch.h borrowersearch.ui
         kocfile.cpp kocfile.h
+        kocfilelock.cpp kocfilelock.h
         borrowersdb.cpp borrowersdb.h
         kohadownload.cpp kohadownload.h
         kohasettingsdialog.cpp kohasettingsdialog.h kohasettingsdialog.ui

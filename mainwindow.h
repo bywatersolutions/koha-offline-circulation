@@ -23,6 +23,7 @@
 #include <QDateTime>
 #include <QMainWindow>
 #include <QSqlDatabase>
+#include <memory>
 #include "ui_mainwindow.h"
 
 class QLabel;
@@ -35,6 +36,7 @@ class KohaUpload;
 class UpdateCheck;
 class UpdateInstaller;
 struct UpdateAsset;
+class KocFileLock;
 
 class MainWindow : public QMainWindow,
                    private Ui::MainWindow
@@ -63,6 +65,12 @@ class MainWindow : public QMainWindow,
         void saveFile(const QString&);
         void loadFile(const QString&);
         QString defaultFilePath();
+        static QString loginName();
+
+        std::unique_ptr<KocFileLock> lockFile( const QString & path, bool create, bool * inUse );
+        bool holdsLockOn( const QString & path ) const;
+        void reportFileInUse( const QString & path );
+        bool mergeFiles( const QStringList & inputs, const QString & output );
 
         void addRecentFile( const QString & path );
         void updateRecentFilesMenu();
@@ -90,6 +98,7 @@ class MainWindow : public QMainWindow,
         void saveFile();
         void saveFileAs();
         void openRecentFile();
+        void mergeFiles();
         void selectBorrowersDbFile();
         void selectDefaultKocSavePath();
         void showKohaSettings();
@@ -139,6 +148,10 @@ class MainWindow : public QMainWindow,
 
     private:
         QString mFilePath;
+        // Held while mFilePath is open, so no other login or window opens
+        // the file and saves over it. Empty where the folder can't be
+        // locked, a network share without locks say
+        std::unique_ptr<KocFileLock> mFileLock;
         QString defaultKocSavePath;
         QLabel *mStatLabel;
         QMenu *mRecentFilesMenu;

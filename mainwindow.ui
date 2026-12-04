@@ -872,6 +872,7 @@
     <addaction name="actionSave"/>
     <addaction name="actionSaveAs"/>
     <addaction name="separator"/>
+    <addaction name="actionMergeFiles"/>
     <addaction name="actionUploadToKoha"/>
     <addaction name="separator"/>
     <addaction name="actionClose"/>
@@ -998,6 +999,11 @@
    </property>
    <property name="text">
     <string>Set Default KOC Save Path</string>
+   </property>
+  </action>
+  <action name="actionMergeFiles">
+   <property name="text">
+    <string>&amp;Merge Files...</string>
    </property>
   </action>
   <action name="actionUploadToKoha">

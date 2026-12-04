@@ -23,6 +23,8 @@
 #include <QTemporaryDir>
 
 #include "borrowersdb.h"
+#include "kocfile.h"
+#include "kocfilelock.h"
 #include "mainwindow.h"
 
 static QMessageBox *visibleMessageBox()
@@ -63,12 +65,51 @@ class MessageBoxAnswer
             mAnswered++;
             mText = box->text();
 
-            if ( QAbstractButton *button = box->button( mAnswer ) ) button->click();
+            // A box with only OK, a warning say, gets OK
+            QAbstractButton *button = box->button( mAnswer );
+            if ( ! button ) button = box->button( QMessageBox::Ok );
+            if ( button ) button->click();
         }
 
         QMessageBox::StandardButton mAnswer;
         int mAnswered = 0;
         QString mText;
+        QTimer mTimer;
+};
+
+/* Picks a file in the next file dialog, or cancels it when the path is
+ * empty. Needs Qt's own dialog, main() turns native dialogs off */
+class FileDialogAnswer
+{
+    public:
+        explicit FileDialogAnswer( const QString & path )
+            : mPath( path )
+        {
+            QObject::connect( &mTimer, &QTimer::timeout, [this]() { answerIfShown(); } );
+            mTimer.start( 0 );
+        }
+
+        ~FileDialogAnswer() { mTimer.stop(); }
+
+    private:
+        void answerIfShown()
+        {
+            for ( QWidget *widget : QApplication::topLevelWidgets() ) {
+                QFileDialog *dialog = qobject_cast<QFileDialog *>( widget );
+                if ( ! dialog || ! dialog->isVisible() ) continue;
+
+                mTimer.stop();
+                if ( mPath.isEmpty() ) {
+                    dialog->reject();
+                } else {
+                    dialog->selectFile( mPath );
+                    static_cast<QDialog *>( dialog )->accept();
+                }
+                return;
+            }
+        }
+
+        QString mPath;
         QTimer mTimer;
 };
 
@@ -88,8 +129,19 @@ class TestMainWindow : public QObject
         void closingWithPendingBarcodesCanBeRefused();
         void closingWithPendingBarcodesCanBeConfirmed();
         void closingTheFileAsksAboutPendingBarcodesEvenAfterAnUpload();
+        void newFilesAreNamedAfterTheLogin();
+        void aFileOpenInOneWindowCannotBeOpenedInAnother();
+        void aWindowCanReopenItsOwnFile();
+        void saveAsOntoAFileOpenElsewhereIsRefused();
+        void savingAFileOpenElsewhereIsRefused();
+        void mergeFilesCombinesEachLoginsFile();
+        void mergeFilesWarnsAboutFilesStillOpen();
+        void mergeFilesCanOpenTheResult();
+        void mergeFilesWontWriteOverAFileBeingMerged();
+        void mergeFilesRefusesFilesItCannotRead();
 
     private:
+        void saveLines( MainWindow & window, const QString & path, const QStringList & lines );
         void addRow( MainWindow & window, const QString & type, const QString & cardnumber,
                      const QString & barcode, const QString & payment, const QString & date );
 };
@@ -115,12 +167,15 @@ void TestMainWindow::saveLoadRoundTrip()
     QVERIFY( dir.isValid() );
     QString path = dir.filePath( "roundtrip.koc" );
 
-    MainWindow saver;
-    addRow( saver, "issue", "23529001000463", "31000000123456", "", "2026-07-23 10-15-30 000" );
-    addRow( saver, "return", "", "31000000654321", "", "2026-07-23 10-16-00 000" );
-    addRow( saver, "payment", "23529001000463", "", "5.00", "2026-07-23 10-17-00 000" );
+    // The window that saved it lets go of the file once it closes
+    {
+        MainWindow saver;
+        addRow( saver, "issue", "23529001000463", "31000000123456", "", "2026-07-23 10-15-30 000" );
+        addRow( saver, "return", "", "31000000654321", "", "2026-07-23 10-16-00 000" );
+        addRow( saver, "payment", "23529001000463", "", "5.00", "2026-07-23 10-17-00 000" );
 
-    saver.saveFile( path );
+        saver.saveFile( path );
+    }
 
     // The written file is the wire format Koha parses
     QFile file( path );
@@ -170,6 +225,7 @@ void TestMainWindow::patronNameFromBorrowersDb()
     addRow( saver, "return", "", "31000000654321", "", "2026-09-03 10-16-00 000" );
     addRow( saver, "issue", "NOSUCHCARD", "31000000111111", "", "2026-09-03 10-17-00 000" );
     saver.saveFile( path );
+    QVERIFY( saver.closeFile( true ) );   // lets go of the file
 
     // The file doesn't carry names, they come from the database on load
     MainWindow loader;
@@ -200,6 +256,7 @@ void TestMainWindow::earlierSessionsGroupedNewestFirst()
     addRow( saver, "issue", "CARDB", "31000000000005", "", "2026-09-03 12-10-30 004" );
     addRow( saver, "issue", "CARDB", "31000000000006", "", "2026-09-03 12-10-30 009" );
     saver.saveFile( path );
+    QVERIFY( saver.closeFile( true ) );   // lets go of the file
 
     MainWindow loader;
     loader.loadFile( path );
@@ -321,6 +378,298 @@ void TestMainWindow::closingTheFileAsksAboutPendingBarcodesEvenAfterAnUpload()
     QCOMPARE( window.tableWidgetHistory->rowCount(), 0 );
 }
 
+static const QString A = "2026-12-01 09-00-00 000\treturn\t31000000000001";
+static const QString B = "2026-12-01 09-05-00 000\treturn\t31000000000002";
+static const QString C = "2026-12-01 09-10-00 000\treturn\t31000000000003";
+static const QString D = "2026-12-01 09-15-00 000\treturn\t31000000000004";
+
+// A window holding these transaction lines, saved to path
+void TestMainWindow::saveLines( MainWindow & window, const QString & path, const QStringList & lines )
+{
+    for ( const QString & line : lines ) {
+        KocTransaction transaction = KocFile::parseLine( line );
+        int row = window.tableWidgetHistory->rowCount();
+        window.tableWidgetHistory->insertRow( row );
+        window.tableWidgetHistory->setItem( row, MainWindow::COLUMN_TYPE, new QTableWidgetItem( transaction.type ) );
+        window.tableWidgetHistory->setItem( row, MainWindow::COLUMN_DATE, new QTableWidgetItem( transaction.date ) );
+        window.tableWidgetHistory->setItem( row, MainWindow::COLUMN_BARCODE, new QTableWidgetItem( transaction.barcode ) );
+    }
+    window.mFilePath = path;
+    window.saveFile( path );
+}
+
+static QStringList linesIn( const QString & path )
+{
+    QFile file( path );
+    if ( ! file.open( QIODevice::ReadOnly | QIODevice::Text ) ) return { "<unreadable>" };
+    return KocFile::transactionLines( QString::fromUtf8( file.readAll() ) );
+}
+
+void TestMainWindow::newFilesAreNamedAfterTheLogin()
+{
+    const char *variable = "USER";
+#ifdef Q_OS_WIN
+    variable = "USERNAME";
+#endif
+    QByteArray saved = qgetenv( variable );
+    qputenv( variable, "kkosiec" );
+
+    MainWindow window;
+    QString name = QFileInfo( window.defaultFilePath() ).fileName();
+
+    qputenv( variable, saved );
+    QVERIFY2( name.startsWith( "koha-offline-circ-kkosiec-" ) && name.endsWith( ".koc" ), qPrintable( name ) );
+}
+
+// Another login, or another window, opening the file this one has open
+// is told it's in use, and keeps the file it had
+void TestMainWindow::aFileOpenInOneWindowCannotBeOpenedInAnother()
+{
+    QTemporaryDir dir;
+    QVERIFY( dir.isValid() );
+    QString path = dir.filePath( "kkosiec.koc" );
+
+    MainWindow first;
+    saveLines( first, path, { A, B } );
+
+    MainWindow second;
+    {
+        MessageBoxAnswer answer( QMessageBox::Ok );
+        second.loadFile( path );
+        QCOMPARE( answer.answered(), 1 );
+        QVERIFY2( answer.text().contains( "open in another login" ), qPrintable( answer.text() ) );
+    }
+    QVERIFY( second.mFilePath.isEmpty() );
+    QCOMPARE( second.tableWidgetHistory->rowCount(), 0 );
+
+    // Once the first window closes it, it's free
+    QVERIFY( first.closeFile( true ) );
+    {
+        MessageBoxAnswer answer( QMessageBox::Ok );
+        second.loadFile( path );
+        QCOMPARE( answer.answered(), 0 );
+    }
+    QCOMPARE( second.mFilePath, path );
+    QCOMPARE( second.tableWidgetHistory->rowCount(), 2 );
+}
+
+void TestMainWindow::aWindowCanReopenItsOwnFile()
+{
+    QTemporaryDir dir;
+    QVERIFY( dir.isValid() );
+    QString path = dir.filePath( "own.koc" );
+
+    MainWindow window;
+    saveLines( window, path, { A } );
+    {
+        MessageBoxAnswer answer( QMessageBox::Yes );
+        window.loadFile( path );
+        QCOMPARE( answer.answered(), 1 );   // close the current file?, and no in use warning
+    }
+    QCOMPARE( window.mFilePath, path );
+    QCOMPARE( window.tableWidgetHistory->rowCount(), 1 );
+
+    // Still this window's
+    MainWindow other;
+    MessageBoxAnswer answer( QMessageBox::Ok );
+    other.loadFile( path );
+    QCOMPARE( answer.answered(), 1 );
+    QVERIFY( other.mFilePath.isEmpty() );
+}
+
+void TestMainWindow::saveAsOntoAFileOpenElsewhereIsRefused()
+{
+    QTemporaryDir dir;
+    QVERIFY( dir.isValid() );
+    QString theirs = dir.filePath( "theirs.koc" );
+    QString mine = dir.filePath( "mine.koc" );
+
+    MainWindow first;
+    saveLines( first, theirs, { A } );
+    MainWindow second;
+    saveLines( second, mine, { B } );
+
+    {
+        FileDialogAnswer pick( theirs );
+        MessageBoxAnswer answer( QMessageBox::Yes );
+        second.saveFileAs();
+        QCOMPARE( answer.answered(), 2 );   // replace it?, then in use
+    }
+    QCOMPARE( second.mFilePath, mine );
+    QCOMPARE( linesIn( theirs ), QStringList( { A } ) );
+
+    // Its own file is still its own
+    MainWindow third;
+    MessageBoxAnswer answer( QMessageBox::Ok );
+    third.loadFile( mine );
+    QCOMPARE( answer.answered(), 1 );
+}
+
+void TestMainWindow::savingAFileOpenElsewhereIsRefused()
+{
+    QTemporaryDir dir;
+    QVERIFY( dir.isValid() );
+    QString path = dir.filePath( "shared.koc" );
+
+    MainWindow first;
+    saveLines( first, path, { A } );
+
+    MainWindow second;
+    MessageBoxAnswer answer( QMessageBox::Ok );
+    saveLines( second, path, { B } );
+    QCOMPARE( answer.answered(), 1 );
+    QVERIFY2( answer.text().contains( "open in another login" ), qPrintable( answer.text() ) );
+    QCOMPARE( linesIn( path ), QStringList( { A } ) );
+}
+
+// Two staff at one desk, each signed in as themselves, each with a file
+// of their own. At the end of the day one file has them all, in order
+void TestMainWindow::mergeFilesCombinesEachLoginsFile()
+{
+    QTemporaryDir dir;
+    QVERIFY( dir.isValid() );
+    QString morning = dir.filePath( "morning.koc" );
+    QString afternoon = dir.filePath( "afternoon.koc" );
+    QString merged = dir.filePath( "merged.koc" );
+
+    {
+        MainWindow first;
+        saveLines( first, morning, { A, C } );
+        MainWindow second;
+        saveLines( second, afternoon, { B, D } );
+    }
+
+    MainWindow admin;
+    {
+        MessageBoxAnswer answer( QMessageBox::No );
+        QVERIFY( admin.mergeFiles( { morning, afternoon }, merged ) );
+        QCOMPARE( answer.answered(), 1 );   // open it now?
+        QVERIFY2( answer.text().contains( "Merged 4 transaction(s) from 2 files" ), qPrintable( answer.text() ) );
+    }
+    QCOMPARE( linesIn( merged ), QStringList( { A, B, C, D } ) );
+    QFile file( merged );
+    QVERIFY( file.open( QIODevice::ReadOnly ) );
+    QVERIFY( KocFile::isHeaderLine( QString::fromUtf8( file.readLine() ) ) );
+
+    // The files merged are left as they were
+    QCOMPARE( linesIn( morning ), QStringList( { A, C } ) );
+    QCOMPARE( linesIn( afternoon ), QStringList( { B, D } ) );
+
+    // Merging the merged file again with one it came from doubles nothing
+    QString again = dir.filePath( "again.koc" );
+    MessageBoxAnswer answer( QMessageBox::No );
+    QVERIFY( admin.mergeFiles( { merged, morning }, again ) );
+    QVERIFY2( answer.text().contains( "2 transaction(s) were in more than one file" ), qPrintable( answer.text() ) );
+    QCOMPARE( linesIn( again ), QStringList( { A, B, C, D } ) );
+}
+
+// Someone's still at the desk with their file open: what they add after
+// the merge won't be in it, so ask first
+void TestMainWindow::mergeFilesWarnsAboutFilesStillOpen()
+{
+    QTemporaryDir dir;
+    QVERIFY( dir.isValid() );
+    QString closed = dir.filePath( "closed.koc" );
+    QString open = dir.filePath( "open.koc" );
+    QString merged = dir.filePath( "merged.koc" );
+
+    {
+        MainWindow first;
+        saveLines( first, closed, { A } );
+    }
+    MainWindow second;
+    saveLines( second, open, { B } );
+
+    MainWindow admin;
+    {
+        MessageBoxAnswer answer( QMessageBox::No );
+        QVERIFY( ! admin.mergeFiles( { closed, open }, merged ) );
+        QCOMPARE( answer.answered(), 1 );
+        QVERIFY2( answer.text().contains( QDir::toNativeSeparators( open ) ), qPrintable( answer.text() ) );
+        QVERIFY( ! answer.text().contains( QDir::toNativeSeparators( closed ) ) );
+    }
+    QVERIFY( ! QFile::exists( merged ) );
+
+    {
+        MessageBoxAnswer answer( QMessageBox::Yes );
+        QVERIFY( admin.mergeFiles( { closed, open }, merged ) );
+        QCOMPARE( answer.answered(), 2 );   // still open, merge anyway?, then open it now?
+    }
+    QCOMPARE( linesIn( merged ), QStringList( { A, B } ) );
+}
+
+void TestMainWindow::mergeFilesCanOpenTheResult()
+{
+    QTemporaryDir dir;
+    QVERIFY( dir.isValid() );
+    QString one = dir.filePath( "one.koc" );
+    QString two = dir.filePath( "two.koc" );
+    QString merged = dir.filePath( "merged.koc" );
+    {
+        MainWindow first;
+        saveLines( first, one, { A } );
+        MainWindow second;
+        saveLines( second, two, { B } );
+    }
+
+    MainWindow admin;
+    MessageBoxAnswer answer( QMessageBox::Yes );
+    QVERIFY( admin.mergeFiles( { one, two }, merged ) );
+    QCOMPARE( admin.mFilePath, merged );
+    QCOMPARE( admin.tableWidgetHistory->rowCount(), 2 );
+}
+
+void TestMainWindow::mergeFilesWontWriteOverAFileBeingMerged()
+{
+    QTemporaryDir dir;
+    QVERIFY( dir.isValid() );
+    QString one = dir.filePath( "one.koc" );
+    QString two = dir.filePath( "two.koc" );
+    {
+        MainWindow first;
+        saveLines( first, one, { A } );
+        MainWindow second;
+        saveLines( second, two, { B } );
+    }
+
+    MainWindow admin;
+    MessageBoxAnswer answer( QMessageBox::Ok );
+    QVERIFY( ! admin.mergeFiles( { one, two }, two ) );
+    QCOMPARE( answer.answered(), 1 );
+    QCOMPARE( linesIn( two ), QStringList( { B } ) );
+
+    // Nor over the file this window has open
+    QString mine = dir.filePath( "mine.koc" );
+    saveLines( admin, mine, { C } );
+    QVERIFY( ! admin.mergeFiles( { one, two }, mine ) );
+    QCOMPARE( answer.answered(), 2 );
+    QCOMPARE( linesIn( mine ), QStringList( { C } ) );
+}
+
+void TestMainWindow::mergeFilesRefusesFilesItCannotRead()
+{
+    QTemporaryDir dir;
+    QVERIFY( dir.isValid() );
+    QString one = dir.filePath( "one.koc" );
+    QString notes = dir.filePath( "notes.koc" );
+    QString merged = dir.filePath( "merged.koc" );
+    {
+        MainWindow first;
+        saveLines( first, one, { A } );
+    }
+    QFile file( notes );
+    QVERIFY( file.open( QIODevice::WriteOnly ) );
+    file.write( "shopping list\n" );
+    file.close();
+
+    MainWindow admin;
+    MessageBoxAnswer answer( QMessageBox::Ok );
+    QVERIFY( ! admin.mergeFiles( { one, notes }, merged ) );
+    QCOMPARE( answer.answered(), 1 );
+    QVERIFY2( answer.text().contains( QDir::toNativeSeparators( notes ) ), qPrintable( answer.text() ) );
+    QVERIFY( ! QFile::exists( merged ) );
+}
+
 int main( int argc, char *argv[] )
 {
     // No window system needed, and keep the test's QSettings away from
@@ -328,6 +677,9 @@ int main( int argc, char *argv[] )
     if ( qEnvironmentVariable( "QT_QPA_PLATFORM" ).isEmpty() ) {
         qputenv( "QT_QPA_PLATFORM", "offscreen" );
     }
+
+    // The Save As tests answer Qt's own file dialog
+    QApplication::setAttribute( Qt::AA_DontUseNativeDialogs );
 
     QApplication app( argc, argv );
 

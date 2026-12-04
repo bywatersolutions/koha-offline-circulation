@@ -25,6 +25,7 @@
 #include "mainwindow.h"
 #include "borrowersearch.h"
 #include "kocfile.h"
+#include "kocfilelock.h"
 #include "kohadownload.h"
 #include "kohasettingsdialog.h"
 #include "kohaupload.h"
@@ -143,6 +144,9 @@ void MainWindow::setupActions()
   connect(actionNew, SIGNAL(triggered(bool)),
           this, SLOT(newFile()));
   actionNew->setShortcut(tr("Ctrl+N"));
+
+  connect(actionMergeFiles, SIGNAL(triggered(bool)),
+          this, SLOT(mergeFiles()));
 
   connect(actionUploadToKoha, SIGNAL(triggered(bool)),
           this, SLOT(uploadToKoha()));
@@ -579,6 +583,7 @@ bool MainWindow::closeFile( bool skipConfirmation )
   }
 
   mFilePath = "";
+  mFileLock.reset();
 
   clearHistory();
   cancelReturns();
@@ -601,11 +606,30 @@ void MainWindow::loadFile()
 
 void MainWindow::loadFile(const QString &filename)
 {
+  // Another login or window with the file open would save over anything
+  // this one added. Opening the file this window already has is fine
+  bool reopening = holdsLockOn( filename );
+  std::unique_ptr<KocFileLock> lock;
+  if ( ! reopening ) {
+    bool inUse = false;
+    lock = lockFile( filename, false, &inUse );
+    if ( inUse ) {
+      reportFileInUse( filename );
+      return;
+    }
+  }
+
   if ( ! closeFile() ) return;
+
+  if ( reopening ) {
+    bool inUse = false;
+    lock = lockFile( filename, false, &inUse );
+  }
 
   QFile file(filename);
   if (file.open(QIODevice::ReadOnly|QIODevice::Text)) {
     mFilePath = filename;
+    mFileLock = std::move( lock );
 
 	QTextStream stream( &file );
 	stream.readLine(); // Ignore the header line
@@ -656,6 +680,23 @@ void MainWindow::saveFile()
 
 void MainWindow::saveFile(const QString &name)
 {
+  // A new file becomes this window's on its first save
+  if ( ! holdsLockOn( name ) ) {
+    bool inUse = false;
+    std::unique_ptr<KocFileLock> lock = lockFile( name, true, &inUse );
+    if ( inUse ) {
+      statusBar()->showMessage(tr("Failed to save file."), 3000);
+      QMessageBox::critical(this, tr("Failed to Save File"),
+                            tr("Could not write the file:\n%1\n\n"
+                               "It's open in another login or window. "
+                               "Transactions are not being saved! "
+                               "Use File, Save As to save them to a file of your own.")
+                                .arg( QDir::toNativeSeparators( name ) ));
+      return;
+    }
+    if ( lock ) mFileLock = std::move( lock );
+  }
+
   QFile file(name);
 
   if ( file.open(QIODevice::WriteOnly|QIODevice::Text) ) {
@@ -700,20 +741,194 @@ void MainWindow::saveFile(const QString &name)
 // set, otherwise bare so a Save As dialog opens in the working directory
 QString MainWindow::defaultFilePath()
 {
-  QString fileName = KocFile::defaultFileName( QDateTime::currentDateTime() );
+  QString fileName = KocFile::defaultFileName( QDateTime::currentDateTime(), loginName() );
   if ( defaultKocSavePath.isEmpty() ) return fileName;
 
   return defaultKocSavePath + "/" + fileName;
 }
 
+// Who's signed in to the computer, for naming their file
+QString MainWindow::loginName()
+{
+#ifdef Q_OS_WIN
+  QString name = qEnvironmentVariable( "USERNAME" );
+#else
+  QString name = qEnvironmentVariable( "USER" );
+#endif
+  if ( name.isEmpty() ) name = QDir::home().dirName();
+  return name;
+}
+
+/* A lock on path for this window to hold while it has the file open.
+ * inUse says another login or window holds it already. Where the
+ * folder can't be locked at all the result is empty and inUse false:
+ * better to open the file unguarded than not at all. */
+std::unique_ptr<KocFileLock> MainWindow::lockFile( const QString & path, bool create, bool * inUse )
+{
+  *inUse = false;
+
+  auto lock = std::make_unique<KocFileLock>( path );
+  if ( lock->lock( 0, create ) ) return lock;
+
+  *inUse = lock->heldElsewhere();
+  if ( ! *inUse ) qWarning() << "Could not lock" << path;
+  return nullptr;
+}
+
+bool MainWindow::holdsLockOn( const QString & path ) const
+{
+  return mFileLock && QFileInfo( mFileLock->path() ) == QFileInfo( path );
+}
+
+void MainWindow::reportFileInUse( const QString & path )
+{
+  QMessageBox::warning(this, tr("File In Use"),
+                       tr("This file is open in another login or window:\n%1\n\n"
+                          "Each login keeps a file of its own, so nobody saves over "
+                          "anyone else's transactions. At the end of the day, use "
+                          "File, Merge Files to combine everyone's files into one.")
+                           .arg( QDir::toNativeSeparators( path ) ));
+}
+
+void MainWindow::mergeFiles()
+{
+  QString filter = tr("Koha Offline Circulation Files (*.koc)");
+  QString folder = defaultKocSavePath.isEmpty() ? QDir::homePath() : defaultKocSavePath;
+
+  QStringList inputs = QFileDialog::getOpenFileNames(this, TITLE + " - " + tr("Merge Files"),
+                                                     folder, filter);
+  if ( inputs.isEmpty() ) return;
+  if ( inputs.count() < 2 ) {
+    QMessageBox::information(this, tr("Merge Files"), tr("Choose two or more files to merge."));
+    return;
+  }
+
+  QString name = KocFile::defaultFileName( QDateTime::currentDateTime(), "merged" );
+  QString output = QFileDialog::getSaveFileName(this, TITLE + " - " + tr("Save Merged File"),
+                                                QFileInfo( inputs.first() ).absolutePath() + "/" + name,
+                                                filter);
+  if ( output.isEmpty() ) return;
+  if ( ! output.endsWith( ".koc" ) ) output += ".koc";
+
+  mergeFiles( inputs, output );
+}
+
+/* Every transaction in inputs, written to output as one file in date
+ * order, ready to upload. See KocFile::combine() for how lines in more
+ * than one file are counted. The inputs are left as they are. */
+bool MainWindow::mergeFiles( const QStringList & inputs, const QString & output )
+{
+  // Writing over a file being merged, or one a window has open, would
+  // lose what's in it
+  for ( const QString & input : inputs ) {
+    if ( QFileInfo( input ) == QFileInfo( output ) ) {
+      QMessageBox::warning(this, tr("Merge Files"),
+                           tr("Save the merged file as a new file, not one of the files being merged."));
+      return false;
+    }
+  }
+  {
+    bool inUse = false;
+    std::unique_ptr<KocFileLock> lock = QFile::exists( output ) ? lockFile( output, false, &inUse ) : nullptr;
+    if ( inUse || holdsLockOn( output ) ) {
+      reportFileInUse( output );
+      return false;
+    }
+  }
+
+  QList<QStringList> files;
+  QStringList unreadable;
+  QStringList stillOpen;
+  int read = 0;
+  for ( const QString & input : inputs ) {
+    QFile file( input );
+    QString text;
+    if ( file.open( QIODevice::ReadOnly ) ) text = QString::fromUtf8( file.readAll() );
+    if ( ! KocFile::isHeaderLine( text.section( '\n', 0, 0 ) ) ) {
+      unreadable.append( QDir::toNativeSeparators( input ) );
+      continue;
+    }
+
+    QStringList lines = KocFile::transactionLines( text );
+    files.append( lines );
+    read += lines.count();
+
+    // Saved on every commit, so complete, but more may come
+    bool inUse = holdsLockOn( input );
+    if ( ! inUse ) lockFile( input, false, &inUse );
+    if ( inUse ) stillOpen.append( QDir::toNativeSeparators( input ) );
+  }
+
+  if ( ! unreadable.isEmpty() ) {
+    QMessageBox::warning(this, tr("Merge Files"),
+                         tr("These aren't Koha offline circulation files, or can't be read:\n\n%1\n\n"
+                            "Nothing was merged.").arg( unreadable.join( "\n" ) ));
+    return false;
+  }
+
+  if ( ! stillOpen.isEmpty() ) {
+    int ret = QMessageBox::question(this, tr("Merge Files"),
+                                    tr("These files are still open, in this or another login:\n\n%1\n\n"
+                                       "Anything added to them from now on won't be in the merged file. "
+                                       "Merge anyway?").arg( stillOpen.join( "\n" ) ),
+                                    QMessageBox::Yes | QMessageBox::No);
+    if ( ret != QMessageBox::Yes ) return false;
+  }
+
+  QStringList lines = KocFile::combine( files );
+  QString text = KocFile::headerLine( FILE_VERSION, VERSION ) + "\n";
+  for ( const QString & line : lines ) text += line + "\n";
+
+  QSaveFile file( output );
+  bool ok = file.open( QIODevice::WriteOnly | QIODevice::Text );
+  if ( ok ) {
+    QByteArray content = text.toUtf8();
+    ok = file.write( content ) == content.size() && file.commit();
+  }
+  if ( ! ok ) {
+    QMessageBox::critical(this, tr("Merge Files"),
+                          tr("Could not write the merged file:\n%1\n\n%2")
+                              .arg( QDir::toNativeSeparators( output ), file.errorString() ));
+    return false;
+  }
+
+  QString message = tr("Merged %n transaction(s) from %1 files into:\n%2", "", lines.count())
+                        .arg( inputs.count() ).arg( QDir::toNativeSeparators( output ) );
+  if ( read > lines.count() ) {
+    message += "\n\n" + tr("%n transaction(s) were in more than one file and are in the merged file once.",
+                            "", read - lines.count());
+  }
+  message += "\n\n" + tr("Open the merged file now?");
+
+  statusBar()->showMessage( tr("Merged %n transaction(s).", "", lines.count()), 5000 );
+  if ( QMessageBox::question(this, tr("Merge Files"), message, QMessageBox::Yes | QMessageBox::No)
+       == QMessageBox::Yes ) {
+    loadFile( output );
+  }
+
+  return true;
+}
+
 void MainWindow::saveFileAs()
 {
-  mFilePath = QFileDialog::getSaveFileName(this, TITLE + " - " + tr("Save File"),
+  QString path = QFileDialog::getSaveFileName(this, TITLE + " - " + tr("Save File"),
                             defaultFilePath(),
                             tr("Koha Offline Circulation Files (*.koc)"));
-  if ( mFilePath.isEmpty() ) return;
+  if ( path.isEmpty() ) return;
 
-  if ( ! mFilePath.endsWith( ".koc" ) ) mFilePath += ".koc";
+  if ( ! path.endsWith( ".koc" ) ) path += ".koc";
+
+  // Another login's file stays theirs
+  if ( ! holdsLockOn( path ) ) {
+    bool inUse = false;
+    std::unique_ptr<KocFileLock> lock = lockFile( path, true, &inUse );
+    if ( inUse ) {
+      reportFileInUse( path );
+      return;
+    }
+    mFileLock = std::move( lock );
+  }
+  mFilePath = path;
 
   this->setWindowTitle( TITLE + " - " + mFilePath );
 

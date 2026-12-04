@@ -20,7 +20,10 @@
 #include "kocfile.h"
 
 #include <QDateTime>
+#include <QHash>
 #include <QStringList>
+
+#include <algorithm>
 
 QString KocFile::headerLine( const QString & fileVersion, const QString & generatorVersion )
 {
@@ -47,9 +50,60 @@ QString KocFile::formatPayment( double amount )
 
 // Hyphens throughout, so the name survives scripts and USB drives
 // with odd filesystems as well as it survives a human reading it
-QString KocFile::defaultFileName( const QDateTime & dateTime )
+QString KocFile::defaultFileName( const QDateTime & dateTime, const QString & login )
 {
-    return "koha-offline-circ-" + dateTime.toString( "yyyy-MM-dd-hh-mm-ss-zzz" ) + ".koc";
+    QString who;
+    for ( QChar c : login ) {
+        bool safe = ( c >= 'a' && c <= 'z' ) || ( c >= 'A' && c <= 'Z' ) || ( c >= '0' && c <= '9' )
+                    || c == '.' || c == '_' || c == '-';
+        who += safe ? c : QChar( '_' );
+    }
+
+    QString prefix = who.isEmpty() ? "koha-offline-circ-" : "koha-offline-circ-" + who + "-";
+    return prefix + dateTime.toString( "yyyy-MM-dd-hh-mm-ss-zzz" ) + ".koc";
+}
+
+bool KocFile::isHeaderLine( const QString & line )
+{
+    return line.startsWith( "Version=" );
+}
+
+QStringList KocFile::transactionLines( const QString & text )
+{
+    QStringList lines;
+    QStringList fileLines = text.split( '\n' );
+
+    for ( int i = 1; i < fileLines.count(); i++ ) {
+        QString line = fileLines.at( i );
+        if ( line.endsWith( '\r' ) ) line.chop( 1 );
+        if ( line.isEmpty() ) break;
+        lines.append( line );
+    }
+
+    return lines;
+}
+
+QStringList KocFile::combine( const QList<QStringList> & files )
+{
+    QStringList lines;
+    QHash<QString, int> kept;
+
+    for ( const QStringList & file : files ) {
+        QHash<QString, int> inFile;
+        for ( const QString & line : file ) {
+            // Past what an earlier file already brought
+            if ( ++inFile[line] > kept.value( line ) ) {
+                kept[line] = inFile[line];
+                lines.append( line );
+            }
+        }
+    }
+
+    std::stable_sort( lines.begin(), lines.end(), []( const QString & a, const QString & b ) {
+        return a.section( '\t', 0, 0 ) < b.section( '\t', 0, 0 );
+    } );
+
+    return lines;
 }
 
 KocTransaction KocFile::parseLine( const QString & line )
